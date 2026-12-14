@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Rgame</title>
+<meta name="description" content="Rgame - a driving game. Stay on the road.">
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  const music = document.getElementById('music');
+  let muted = false;
+  try { muted = localStorage.getItem('road.muted') === '1'; } catch {}
+  if (music) {
+    music.volume = 0.45;
+    music.muted = muted;
+  }
+  const toggleMute = () => {
+    muted = !muted;
+    if (music) music.muted = muted;
+    try { localStorage.setItem('road.muted', muted ? '1' : '0'); } catch {}
+  };
+
+  const CAR_W = 32, CAR_H = 60;
+  let W = 0, H = 0, dpr = 1;
+  let roadHalf = 150, amp1 = 160, amp2 = 55;
+
+  const readBest = () => {
+    try { return Number(localStorage.getItem('road.best')) || 0; } catch { return 0; }
+  };
+
+  const state = {
+    mode: 'ready',      // ready | playing | over
+    travelled: 0,       // px of road driven (keeps coasting briefly after a crash)
+    result: 0,          // distance frozen at the moment of the crash
+    carX: 0,
+    steer: 0,           // smoothed steering, -1..1
+    speed: 300,
+    shake: 0,
+    elapsed: 0,
+    best: readBest(),
+  };
+
+  let left = false, right = false, activePointer = null;
+
+  const playerScreenY = () => H * 0.72;
+
+  const layout = () => {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    roadHalf = Math.min(150, W * 0.18);
+    amp1 = W * 0.2;
+    amp2 = W * 0.07;
+    if (state.mode !== 'playing') state.carX = W / 2;
+  };
+
+  // The road is a smoothly winding band, clamped so it always stays on screen.
+  const roadCenter = (worldY) => {
+    const c = W / 2
+      + amp1 * Math.sin(worldY / 1100)
+      + amp2 * Math.sin(worldY / 450 + 2.1);
+    return Math.max(roadHalf + 12, Math.min(W - roadHalf - 12, c));
+  };
+
+  const roundRect = (x, y, w, h, r) => {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  };
+
+  // ---------- drawing ----------
+
+  const drawRoad = () => {
+    const py = playerScreenY();
+    const step = 6;
+    const rows = [];
+    for (let sy = -20; sy <= H + 20; sy += step) {
+      const wy = state.travelled + (py - sy);
+      rows.push({ sy, wy, c: roadCenter(wy) });
+    }
+
+    // black band
+    ctx.beginPath();
+    rows.forEach((r, i) => {
+      const x = r.c - roadHalf;
+      if (i === 0) ctx.moveTo(x, r.sy); else ctx.lineTo(x, r.sy);
+    });
+    for (let i = rows.length - 1; i >= 0; i--) {
+      ctx.lineTo(rows[i].c + roadHalf, rows[i].sy);
+    }
+    ctx.closePath();
+    ctx.fillStyle = '#000';
+    ctx.fill();
+
+    // dashed white center line
+    ctx.fillStyle = '#fff';
+    for (const r of rows) {
+      const m = ((r.wy % 70) + 70) % 70;
+      if (m < 34) ctx.fillRect(r.c - 2, r.sy, 4, step + 1);
+    }
+
+    // white edges
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 3;
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      rows.forEach((r, i) => {
+        const x = r.c + side * (roadHalf - 2);
+        if (i === 0) ctx.moveTo(x, r.sy); else ctx.lineTo(x, r.sy);
+      });
+      ctx.stroke();
+    }
+  };
+
+  // Top-down Ford Ranger Wildtrak: double cab up front, open bed behind,
+  // chunky off-road tires, black grille, mirrors, roof rails and sports bar.
+  const drawCar = () => {
+    const py = playerScreenY();
+    const hw = CAR_W / 2, hh = CAR_H / 2;
+
+    ctx.save();
+    ctx.translate(state.carX, py);
+    ctx.rotate(state.steer * 0.16);
+
+    // chunky off-road tires
+    ctx.fillStyle = '#000';
+    const tw = 8, th = 16;
+    ctx.fillRect(-hw - 2, -hh + 5, tw, th);
+    ctx.fillRect(hw - tw + 2, -hh + 5, tw, th);
+    ctx.fillRect(-hw - 2, hh - 5 - th, tw, th);
+    ctx.fillRect(hw - tw + 2, hh - 5 - th, tw, th);
+
+    // side mirrors
+    ctx.fillRect(-hw - 5, -hh + 22, 6, 3);
+    ctx.fillRect(hw - 1, -hh + 22, 6, 3);
+
+    // body
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 2.5;
+    roundRect(-hw, -hh, CAR_W, CAR_H, 7);
+    ctx.fill();
+    ctx.stroke();
+
+    // black grille
+    ctx.fillStyle = '#000';
+    roundRect(-hw + 4, -hh + 2.5, CAR_W - 8, 6, 2);
+    ctx.fill();
+
+    // hood creases
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-6, -hh + 11); ctx.lineTo(-7.5, -hh + 17);
+    ctx.moveTo(6, -hh + 11); ctx.lineTo(7.5, -hh + 17);
+    ctx.stroke();
+
+    // windshield
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.moveTo(-hw + 4, -hh + 17);
+    ctx.lineTo(hw - 4, -hh + 17);
+    ctx.lineTo(hw - 6, -hh + 26);
+    ctx.lineTo(-hw + 6, -hh + 26);
+    ctx.closePath();
+    ctx.fill();
+
+    // roof rails
+    ctx.fillRect(-hw + 5, -hh + 27, 2.5, 10);
+    ctx.fillRect(hw - 7.5, -hh + 27, 2.5, 10);
+
+    // rear window
+    ctx.beginPath();
+    ctx.moveTo(-hw + 4.5, -hh + 38);
+    ctx.lineTo(hw - 4.5, -hh + 38);
+    ctx.lineTo(hw - 6, -hh + 42);
+    ctx.lineTo(-hw + 6, -hh + 42);
+    ctx.closePath();
+    ctx.fill();
+
+    // sports bar over the bed
+    roundRect(-hw + 3, -hh + 44, CAR_W - 6, 3, 1.5);
+    ctx.fill();
+
+    // cargo bed
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 2;
+    roundRect(-hw + 4, -hh + 48, CAR_W - 8, 9, 2);
+    ctx.stroke();
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(-hw + 6, -hh + 51); ctx.lineTo(hw - 6, -hh + 51);
+    ctx.moveTo(-hw + 6, -hh + 54); ctx.lineTo(hw - 6, -hh + 54);
+    ctx.stroke();
+
+    // tailgate + handle
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-hw + 5, -hh + 58); ctx.lineTo(hw - 5, -hh + 58);
+    ctx.stroke();
+    ctx.fillRect(-3, -hh + 57, 6, 2);
+
+    ctx.restore();
+  };
+
+  const drawHUD = () => {
+    const shown = state.mode === 'over' ? state.result : state.travelled;
+    ctx.fillStyle = '#000';
+    ctx.textBaseline = 'top';
+    ctx.font = '800 20px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(Math.floor(shown / 10) + ' m', 20, 16);
+    ctx.textAlign = 'right';
+    ctx.font = '600 14px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText('best ' + Math.floor(state.best / 10) + ' m', W - 20, 20);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    if (music) {
+      ctx.font = '600 14px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillStyle = muted ? '#999' : '#000';
+      ctx.fillText(muted ? '\u266a off' : '\u266a', 20, H - 16);
+    }
+  };
+
+  const drawOverlay = () => {
+    if (state.mode === 'playing') return;
+    const over = state.mode === 'over';
+    const w = Math.min(340, W - 48), h = 170;
+    const x = (W - w) / 2, y = H / 2 - h / 2;
+
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    roundRect(x, y, w, h, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#000';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.font = '800 30px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText(over ? 'OFF ROAD' : 'RGAME', W / 2, y + 44);
+
+    ctx.font = '600 15px ui-monospace, Menlo, Consolas, monospace';
+    if (over) {
+      ctx.fillText(Math.floor(state.result / 10) + ' m', W / 2, y + 82);
+      ctx.fillText('best ' + Math.floor(state.best / 10) + ' m', W / 2, y + 106);
+    } else {
+      ctx.fillText('stay on the road', W / 2, y + 84);
+      ctx.fillText('\u2190 \u2192  or  A D  \u00b7  tap left / right', W / 2, y + 106);
+    }
+
+    ctx.font = '600 13px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText('space / tap to ' + (over ? 'drive again' : 'start'), W / 2, y + 142);
+  };
+
+  const render = () => {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    if (state.shake > 0.5) {
+      ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+    }
+    drawRoad();
+    drawCar();
+    ctx.restore();
+
+    drawHUD();
+    drawOverlay();
+  };
+
+  // ---------- game logic ----------
+
+  const crash = () => {
+    state.mode = 'over';
+    state.shake = 16;
+    state.result = state.travelled;
+    if (state.result > state.best) {
+      state.best = state.result;
+      try { localStorage.setItem('road.best', String(Math.floor(state.best))); } catch {}
+    }
+  };
+
+  const start = () => {
+    state.mode = 'playing';
+    state.travelled = 0;
+    state.result = 0;
+    state.elapsed = 0;
+    state.speed = 300;
+    state.steer = 0;
+    state.shake = 0;
+    state.carX = W / 2;
+    left = right = false;
+    if (music) music.play().catch(() => {});
+  };
+
+  const update = (dt) => {
+    if (state.mode === 'playing') {
+      state.elapsed += dt;
+      state.speed = 300 + Math.min(460, state.elapsed * 14);
+      state.travelled += state.speed * dt;
+
+      const target = (right ? 1 : 0) - (left ? 1 : 0);
+      state.steer += (target - state.steer) * Math.min(1, dt * 10);
+
+      state.carX += state.steer * 470 * dt;
+      state.carX = Math.max(CAR_W / 2, Math.min(W - CAR_W / 2, state.carX));
+
+      const c = roadCenter(state.travelled);
+      const pad = CAR_W / 2 - 4;
+      if (state.carX - pad < c - roadHalf || state.carX + pad > c + roadHalf) crash();
+    } else if (state.mode === 'over') {
+      state.travelled += state.speed * dt * 0.2;
+      state.speed *= Math.max(0, 1 - dt * 3.5);
+      state.steer *= Math.max(0, 1 - dt * 6);
+      state.carX += state.steer * 200 * dt;
+    } else {
+      state.steer *= Math.max(0, 1 - dt * 6);
+    }
+    state.shake = Math.max(0, state.shake - dt * 45);
+  };
+
+  // ---------- input ----------
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'ArrowLeft' || e.code === 'KeyA') { left = true; e.preventDefault(); }
+    else if (e.code === 'ArrowRight' || e.code === 'KeyD') { right = true; e.preventDefault(); }
+    else if (e.code === 'Space' || e.code === 'Enter') {
+      e.preventDefault();
+      if (state.mode !== 'playing') start();
+    }
+    else if (e.code === 'KeyM') toggleMute();
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'ArrowLeft' || e.code === 'KeyA') left = false;
+    else if (e.code === 'ArrowRight' || e.code === 'KeyD') right = false;
+  });
+
+  const pointerSide = (x) => {
+    left = x < W / 2;
+    right = !left;
+  };
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (state.mode !== 'playing') { start(); return; }
+    activePointer = e.pointerId;
+    pointerSide(e.clientX);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId === activePointer) pointerSide(e.clientX);
+  });
+
+  const release = (e) => {
+    if (e.pointerId === activePointer) {
+      activePointer = null;
+      left = right = false;
+    }
+  };
+  canvas.addEventListener('pointerup', release);
+  canvas.addEventListener('pointercancel', release);
+
+  window.addEventListener('resize', layout);
+
+  // ---------- main loop ----------
+
+  let last = performance.now();
+  const frame = (now) => {
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  };
+
+  layout();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
